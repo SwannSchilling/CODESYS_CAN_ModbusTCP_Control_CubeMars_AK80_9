@@ -12,7 +12,7 @@ This program provides position control for CubeMars AK80-9 servo motors using:
 - Modbus TCP for SCADA/HMI integration
 - Direct motor control via proprietary CubeMars CAN protocol
 
-## 🔧 Hardware Requirements
+## Hardware Requirements
 
 - **Motor:** CubeMars AK80-9 (tested configuration)
 - **PLC:** Any CODESYS controller with CAN interface and CAA CAN Layer 2 library support
@@ -76,7 +76,7 @@ This program provides position control for CubeMars AK80-9 servo motors using:
 | 2 | 0x0004 | Fault Condition |
 | 3 | 0x0008 | System Active |
 
-## 🚀 Getting Started
+## Getting Started
 
 ### 1. CAN Bus Configuration
 
@@ -102,29 +102,111 @@ Add to your project:
 ### Python (pymodbus)
 
 ```python
-from pymodbus.client import ModbusTcpClient
 import struct
+import time
+import sys
+from pymodbus.client import ModbusTcpClient
 
-client = ModbusTcpClient('192.168.1.100')  # PLC IP adjust to your own IP
-client.connect()
+PLC_IP = '192.168.2.152' # adjust to your PLCs ip
 
-# Write target position 90.0 degrees
-position = 90.0
-pos_bytes = struct.pack('>f', position)  # Big-Endian float
-registers = struct.unpack('>HH', pos_bytes)
-client.write_registers(40001, registers, skip_encode=True)
+def encode_float(val):
+    b = struct.pack('>f', val)
+    return [(b[0] << 8) | b[1], (b[2] << 8) | b[3]]
 
-# Start motion
-client.write_register(40007, 0x0001)
+def build_control_word(start=False, set_manual=False, reset_fault=False, e_stop=False):
+    w = 0
+    if start:       w |= 0x0001
+    if set_manual:  w |= 0x0004
+    if reset_fault: w |= 0x0008
+    if e_stop:      w |= 0x0100
+    return w
 
-# Read position feedback
-result = client.read_input_registers(30001, 2)
-pos_raw = (result.registers[0] << 16) | result.registers[1]
-current_pos = struct.unpack('>f', struct.pack('>I', pos_raw))[0]
-print(f"Position: {current_pos:.1f}°")
+def read_telemetry(client):
+    """Read and display telemetry data from PLC"""
+    res = client.read_input_registers(address=30001, count=12)
+    if not res.isError():
+        regs = res.registers
+        pos = struct.unpack('>f', struct.pack('>HH', regs[0], regs[1]))[0]
+        speed = struct.unpack('>f', struct.pack('>HH', regs[2], regs[3]))[0]
+        current = struct.unpack('>f', struct.pack('>HH', regs[4], regs[5]))[0]
+        temp = regs[6]
+        # Error code is low byte, status word low byte is high byte of register 7
+        error_code = regs[7] & 0xFF
+        print(f"   Position: {pos:.2f}° | Speed: {speed:.2f}°/s | Current: {current:.2f}A | Temp: {temp}°C")
+        print(f"   Error Code: {error_code} (0=OK, 1=Over-temp, 2=Over-current, 3=Over-voltage, 4=Under-voltage, 5=Encoder, 6=MOSFET, 7=Lock-up)")
+        return pos, speed, current, temp, error_code
+    return None, None, None, None, None
+
+def main():
+    client = ModbusTcpClient(PLC_IP, port=502)
+    if not client.connect():
+        print(f"[!] Failed to connect to {PLC_IP}")
+        sys.exit(1)
+    
+    print(f"[+] Connected to {PLC_IP}\n")
+    print("Commands:")
+    print("  Enter position (0-180) to move motor")
+    print("  't' to read telemetry")
+    print("  'q' to quit\n")
+    
+    try:
+        # Switch to MANUAL mode
+        print("Sending: Toggle to Manual Mode...")
+        cmd_manual = build_control_word(set_manual=True)
+        hold_regs = [0]*6 + [cmd_manual, 0, 0, 0, 0, 0]
+        client.write_registers(address=40001, values=hold_regs)
+        time.sleep(0.5)
+        
+        # Initial telemetry
+        pos, _, _, _, _ = read_telemetry(client)
+        if pos is not None:
+            print(f"   Current Position: {pos:.2f}°\n")
+        
+        # Main loop - interactive position commands
+        while True:
+            user_input = input("\nEnter command (position 0-180, 't' for telemetry, 'q' to quit): ").strip()
+            
+            if user_input.lower() == 'q':
+                print("[+] Quitting...")
+                break
+            elif user_input.lower() == 't':
+                read_telemetry(client)
+                continue
+            
+            try:
+                target_pos = float(user_input)
+                if target_pos < 0 or target_pos > 180:
+                    print("[!] Position must be between 0 and 180 degrees")
+                    continue
+                
+                # Send position command with start
+                TARGET_SPD = 200.0
+                TARGET_ACC = 50.0
+                
+                cmd_start = build_control_word(start=True)
+                hold_regs = encode_float(target_pos) + encode_float(TARGET_SPD) + encode_float(TARGET_ACC)
+                hold_regs.extend([cmd_start, 0, 0, 0, 0, 0])
+                
+                client.write_registers(address=40001, values=hold_regs)
+                print(f"Sent: Position={target_pos:.1f}°")
+                
+                # Just report the command - user can type 't' to check telemetry
+                print("   Motor moving... type 't' to check telemetry")
+                    
+            except ValueError:
+                print("[!] Invalid input. Enter a number 0-180, 't' for telemetry, or 'q' to quit")
+        
+    except KeyboardInterrupt:
+        print("\n[!] Interrupted by user")
+    finally:
+        client.close()
+        print("[+] Connection closed")
+
+if __name__ == "__main__":
+    main()
 ```
 
-## 🔍 Debug Variables (Monitor in CODESYS)
+## Debug Variables (Monitor in CODESYS)
 
 | Variable | Description |
 |----------|-------------|
@@ -142,7 +224,7 @@ print(f"Position: {current_pos:.1f}°")
 | `debug_sendCount` | CAN messages sent |
 | `debug_lastError` | Last CAN error code |
 
-## ⚙️ Configurable Parameters
+## Configurable Parameters
 
 Modify in PLC code:
 
@@ -153,7 +235,7 @@ POSITION_TOLERANCE := 1.0;    // Position deadband (degrees)
 SEND_INTERVAL_MS := T#50MS;   // Command rate (20Hz default)
 ```
 
-## 📡 CAN Protocol Details (As Implemented)
+## CAN Protocol Details (As Implemented)
 
 **Telemetry Reception - CAN ID: 0x2968 (29-bit)**
 - 8-byte data payload
@@ -173,7 +255,7 @@ SEND_INTERVAL_MS := T#50MS;   // Command rate (20Hz default)
 - 2-byte data payload
 - Bytes 0-1: Control word (0x0F00 to enable)
 
-## 🔧 Troubleshooting
+## Troubleshooting
 
 | Issue | Check |
 |-------|-------|
@@ -182,10 +264,10 @@ SEND_INTERVAL_MS := T#50MS;   // Command rate (20Hz default)
 | Motor won't enable | Any fault active? Write 0x0008 to 40007 to reset |
 | No Modbus access | Modbus TCP server enabled in CODESYS device configuration |
 
-## 📄 License
+## License
 
 MIT License
 
-## ⚠️ Disclaimer
+## Disclaimer
 
 This code is provided as-is based on the actual implementation shown. Test thoroughly with your specific hardware before production use.
